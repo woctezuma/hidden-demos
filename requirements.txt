@@ -1,0 +1,2 @@
+# No runtime dependencies: the code relies on the Python standard library only.
+# Development dependencies (pytest, pytest-cov, ruff) are pinned in requirements-dev.txt.
