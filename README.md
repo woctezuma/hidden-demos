@@ -28,7 +28,7 @@ As a fallback, the input files can still be copied manually from [SteamDB](https
 
 ## Requirements ##
 
-This code is written in Python 3 (3.11, 3.12 and 3.13 are tested in CI).
+This code is written in Python 3 (3.15 is tested in CI).
 
 The runtime code relies on the Python standard library only. Development dependencies (pytest, pytest-cov, ruff) are pinned in `requirements-dev.txt`.
 

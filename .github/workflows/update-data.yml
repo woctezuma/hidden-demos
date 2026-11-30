@@ -23,7 +23,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: "3.13"
+        python-version: "3.15"
     - name: Fetch data and regenerate the ranking
       run: python fetch_steam_data.py --workers 8
     - name: Commit and push the updated data
