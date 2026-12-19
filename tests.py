@@ -1,6 +1,8 @@
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 import fetch_steam_data
 import match_demo_with_game
@@ -47,6 +49,14 @@ class TestInferGameName(unittest.TestCase):
     def test_bare_demo_keyword(self):
         self.assertEqual(match_demo_with_game.infer_game_name('Demo'), 'Demo')
 
+    def test_trailing_d_after_space_is_stripped(self):
+        self.assertEqual(match_demo_with_game.infer_game_name('Demo d'), 'Demo')
+
+    def test_name_ending_in_d_is_kept(self):
+        self.assertEqual(
+            match_demo_with_game.infer_game_name('Demo Deiland'), 'Demo Deiland'
+        )
+
 
 class TestFindClosestName(unittest.TestCase):
     def test_close_match(self):
@@ -61,6 +71,36 @@ class TestFindClosestName(unittest.TestCase):
         self.assertIsNone(
             match_demo_with_game.find_closest_name('Unknown Thing', ['Factorio'], 0.9)
         )
+
+    def test_sequel_with_different_number_is_rejected(self):
+        self.assertIsNone(
+            match_demo_with_game.find_closest_name('The Forest', ['The Forest 2'], 0.9)
+        )
+
+    def test_different_initial_letter_is_rejected(self):
+        self.assertIsNone(
+            match_demo_with_game.find_closest_name(
+                'Wombie Driver', ['Zombie Driver'], 0.9
+            )
+        )
+
+
+class TestNamesCompatible(unittest.TestCase):
+    def test_same_name(self):
+        self.assertTrue(match_demo_with_game.names_compatible('Portal 2', 'Portal 2'))
+
+    def test_different_version_numbers(self):
+        self.assertFalse(
+            match_demo_with_game.names_compatible('The Forest', 'The Forest 2')
+        )
+
+    def test_different_initial_letter(self):
+        self.assertFalse(
+            match_demo_with_game.names_compatible('Wombie Driver', 'Zombie Driver')
+        )
+
+    def test_empty_name(self):
+        self.assertFalse(match_demo_with_game.names_compatible('', 'Factorio'))
 
 
 class TestMatchAppid(unittest.TestCase):
@@ -109,6 +149,14 @@ class TestMatchAppid(unittest.TestCase):
         self.assertEqual(set(matches), {'427520'})
         self.assertEqual(len(unused), 2)
 
+    def test_match_appid_does_not_mutate_inputs(self):
+        first = match_demo_with_game.match_appid(self.game_data, self.demo_data)
+        second = match_demo_with_game.match_appid(self.game_data, self.demo_data)
+        self.assertEqual(first, second)
+        for game in self.game_data.values():
+            self.assertNotIn('demo_appids', game)
+            self.assertNotIn('demo_appid', game)
+
 
 class TestFetchHelpers(unittest.TestCase):
     def test_parse_search_page(self):
@@ -151,6 +199,89 @@ class TestFetchHelpers(unittest.TestCase):
         self.assertGreater(score, fetch_steam_data.wilson_score_lower_bound(50, 50))
         self.assertLessEqual(score, 1.0)
         self.assertGreaterEqual(score, 0.0)
+
+
+class TestFetchRetries(unittest.TestCase):
+    def _response(self, content: bytes) -> mock.MagicMock:
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = content
+        return response
+
+    def _http_error(self, code: int) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError('https://example.com', code, 'error', None, None)
+
+    def test_http_404_fails_fast(self):
+        with (
+            mock.patch(
+                'urllib.request.urlopen', side_effect=self._http_error(404)
+            ) as urlopen_mock,
+            mock.patch('time.sleep'),
+            self.assertRaises(RuntimeError),
+        ):
+            fetch_steam_data.fetch_bytes('https://example.com')
+        self.assertEqual(urlopen_mock.call_count, 1)
+
+    def test_http_429_is_retried(self):
+        with (
+            mock.patch(
+                'urllib.request.urlopen',
+                side_effect=[self._http_error(429), self._response(b'ok')],
+            ) as urlopen_mock,
+            mock.patch('time.sleep'),
+        ):
+            self.assertEqual(fetch_steam_data.fetch_bytes('https://example.com'), b'ok')
+        self.assertEqual(urlopen_mock.call_count, 2)
+
+    def test_invalid_json_is_retried(self):
+        with (
+            mock.patch(
+                'urllib.request.urlopen',
+                side_effect=[self._response(b'oops'), self._response(b'{"a": 1}')],
+            ) as urlopen_mock,
+            mock.patch('time.sleep'),
+        ):
+            self.assertEqual(
+                fetch_steam_data.fetch_json('https://example.com'), {'a': 1}
+            )
+        self.assertEqual(urlopen_mock.call_count, 2)
+
+    def test_invalid_json_eventually_raises(self):
+        with (
+            mock.patch(
+                'urllib.request.urlopen', return_value=self._response(b'oops')
+            ) as urlopen_mock,
+            mock.patch('time.sleep'),
+            self.assertRaises(RuntimeError),
+        ):
+            fetch_steam_data.fetch_json('https://example.com', retries=3)
+        self.assertEqual(urlopen_mock.call_count, 3)
+
+
+class TestDataValidation(unittest.TestCase):
+    def test_drop_below_ratio_raises(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / 'data.txt'
+            path.write_text('line\n' * 100, encoding='utf8')
+            with self.assertRaises(RuntimeError):
+                fetch_steam_data.check_data_drop(str(path), 40)
+
+    def test_moderate_drop_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / 'data.txt'
+            path.write_text('line\n' * 100, encoding='utf8')
+            fetch_steam_data.check_data_drop(str(path), 60)
+
+    def test_missing_file_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / 'missing.txt'
+            fetch_steam_data.check_data_drop(str(path), 0)
+
+    def test_empty_file_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / 'data.txt'
+            path.write_text('', encoding='utf8')
+            fetch_steam_data.check_data_drop(str(path), 0)
 
 
 class TestMainEndToEnd(unittest.TestCase):
