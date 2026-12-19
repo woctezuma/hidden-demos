@@ -1,6 +1,7 @@
 # Objective: match the appid of demos and games.
 import argparse
 import difflib
+import re
 from pathlib import Path
 
 BASE_STEAM_STORE_URL = 'https://store.steampowered.com/app/'
@@ -98,7 +99,7 @@ def infer_game_name(demo_name: str, verbose: bool = False) -> str:
             return stripped
 
     base = demo_name.split('(')[0].strip()
-    if len(base) > 1 and base.lower()[-1] == 'd':
+    if len(base) > 2 and base.lower().endswith(' d'):
         if verbose:
             print('Demo name ends with a d:\t' + demo_name)
         return base[:-1].strip()
@@ -152,14 +153,26 @@ def load_demo_file(input_filename: str, verbose: bool = False) -> dict:
     return demo_data
 
 
+def names_compatible(name: str, candidate: str) -> bool:
+    lowered_name = name.lower()
+    lowered_candidate = candidate.lower()
+    if not lowered_name or not lowered_candidate:
+        return False
+    if lowered_name[0] != lowered_candidate[0]:
+        return False
+    return re.findall(r'\d+', name) == re.findall(r'\d+', candidate)
+
+
 def find_closest_name(
     name: str, candidates: list[str], cutoff: float = 0.9
 ) -> str | None:
     lowered = [candidate.lower() for candidate in candidates]
-    matches = difflib.get_close_matches(name.lower(), lowered, n=1, cutoff=cutoff)
-    if not matches:
-        return None
-    return candidates[lowered.index(matches[0])]
+    matches = difflib.get_close_matches(name.lower(), lowered, n=5, cutoff=cutoff)
+    for match in matches:
+        candidate = candidates[lowered.index(match)]
+        if names_compatible(name, candidate):
+            return candidate
+    return None
 
 
 def match_appid(
@@ -174,8 +187,9 @@ def match_appid(
     matched_demo_appids = set()
 
     def add_match(appid: str, demo_appid: int) -> None:
-        match_data.setdefault(appid, game_data[appid])
-        match_data[appid].setdefault('demo_appids', []).append(demo_appid)
+        if appid not in match_data:
+            match_data[appid] = {**game_data[appid], 'demo_appids': []}
+        match_data[appid]['demo_appids'].append(demo_appid)
         matched_demo_appids.add(demo_appid)
 
     for demo in demo_data.values():

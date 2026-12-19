@@ -9,8 +9,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import match_demo_with_game
 
@@ -33,7 +35,9 @@ SEARCH_RESULT_PATTERN = re.compile(
 TOTAL_COUNT_PATTERN = re.compile(r'(?P<total>[\d,]+)\s+results match your search')
 
 
-def fetch_bytes(url: str, params: dict | None = None, retries: int = 8) -> bytes:
+def _fetch(
+    url: str, params: dict | None, retries: int, parse: Callable[[bytes], Any]
+) -> Any:
     if params:
         url = f'{url}?{urllib.parse.urlencode(params)}'
     last_error = None
@@ -41,15 +45,28 @@ def fetch_bytes(url: str, params: dict | None = None, retries: int = 8) -> bytes
         try:
             request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
             with urllib.request.urlopen(request, timeout=30) as response:
-                return response.read()
-        except (urllib.error.URLError, TimeoutError) as error:
+                return parse(response.read())
+        except urllib.error.HTTPError as error:
+            if 400 <= error.code < 500 and error.code != 429:
+                raise RuntimeError(
+                    f'Failed to fetch {url}: HTTP {error.code}'
+                ) from error
             last_error = error
+        except (urllib.error.URLError, TimeoutError, ValueError) as error:
+            last_error = error
+        if attempt < retries - 1:
             time.sleep(min(2**attempt, MAX_BACKOFF_SECONDS))
     raise RuntimeError(f'Failed to fetch {url}: {last_error}')
 
 
+def fetch_bytes(url: str, params: dict | None = None, retries: int = 8) -> bytes:
+    return _fetch(url, params, retries, lambda content: content)
+
+
 def fetch_json(url: str, params: dict | None = None, retries: int = 8) -> dict:
-    return json.loads(fetch_bytes(url, params, retries).decode('utf8'))
+    return _fetch(
+        url, params, retries, lambda content: json.loads(content.decode('utf8'))
+    )
 
 
 def safe_fetch(func, appid: int, default):
@@ -86,6 +103,7 @@ def fetch_all_demos(max_pages: int | None = None) -> list[tuple[int, str]]:
                 'cc': 'us',
                 'l': 'english',
                 'start': start,
+                'count': SEARCH_PAGE_SIZE,
             },
         ).decode('utf8')
         page_total_count, page_demos = parse_search_page(page_html)
@@ -113,7 +131,11 @@ def fetch_fullgame(appid: int) -> tuple[int, str] | None:
     fullgame = entry.get('data', {}).get('fullgame')
     if not fullgame:
         return None
-    return int(fullgame['appid']), fullgame['name']
+    fullgame_appid = fullgame.get('appid')
+    fullgame_name = fullgame.get('name')
+    if fullgame_appid is None or fullgame_name is None:
+        return None
+    return int(fullgame_appid), fullgame_name
 
 
 def fetch_all_fullgames(
@@ -227,6 +249,22 @@ def write_game_file(games: list[dict], output_filename: str) -> None:
     print('#games written =', len(sorted_games))
 
 
+def check_data_drop(filename: str, new_count: int, min_ratio: float = 0.5) -> None:
+    path = Path(filename)
+    if not path.exists():
+        return
+    with path.open(encoding='utf8') as infile:
+        old_count = sum(1 for _ in infile)
+    if old_count == 0:
+        return
+    if new_count == 0 or new_count < old_count * min_ratio:
+        raise RuntimeError(
+            f'Refusing to overwrite {filename}: {old_count} lines would become '
+            f'{new_count} lines (minimum ratio: {min_ratio}). '
+            'Check the Steam endpoints, or rerun with --no-validate.'
+        )
+
+
 def main(
     demo_filename: str = 'demo_on_steam.txt',
     game_filename: str = 'top_rated_games_on_steam.txt',
@@ -237,9 +275,10 @@ def main(
     max_games: int | None = None,
     workers: int = 8,
     verbose: bool = False,
+    validate: bool = True,
+    min_ratio: float = 0.5,
 ) -> bool:
     demos = fetch_all_demos(max_pages=max_pages)
-    write_demo_file(demos, demo_filename)
 
     fullgames = fetch_all_fullgames(
         [appid for appid, _ in demos], max_workers=workers, max_demos=max_demos
@@ -265,6 +304,12 @@ def main(
                 'steam_score': positive / (positive + negative),
             }
         )
+
+    if validate and max_pages is None and max_demos is None and max_games is None:
+        check_data_drop(demo_filename, len(demos), min_ratio)
+        check_data_drop(game_filename, len(games), min_ratio)
+
+    write_demo_file(demos, demo_filename)
     write_game_file(games, game_filename)
 
     return match_demo_with_game.main(
@@ -322,6 +367,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         '--workers', type=int, default=8, help='number of parallel requests'
     )
+    parser.add_argument(
+        '--no-validate',
+        dest='validate',
+        action='store_false',
+        help='overwrite the data files even if their line counts drop sharply '
+        '(validation is already skipped when a debug limit is set)',
+    )
+    parser.add_argument(
+        '--min-ratio',
+        type=float,
+        default=0.5,
+        help='minimum allowed ratio between new and existing line counts',
+    )
     parser.add_argument('--verbose', action='store_true', help='print more details')
     return parser.parse_args()
 
@@ -338,4 +396,6 @@ if __name__ == '__main__':
         max_games=args.max_games,
         workers=args.workers,
         verbose=args.verbose,
+        validate=args.validate,
+        min_ratio=args.min_ratio,
     )
